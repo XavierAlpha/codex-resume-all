@@ -1,0 +1,32 @@
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  mock-protocol:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Mock app-server integration tests
+        run: python -m unittest discover -s tests -v
+      - name: Check shell syntax
+        if: runner.os == 'Linux'
+        run: bash -n linux/install.sh && python -m py_compile linux/cr linux/manage.py
+      - name: Parse PowerShell files
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem windows -File | Where-Object { $_.Extension -in ".ps1", ".psm1", ".psd1" } | ForEach-Object {
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$tokens,[ref]$errors)
+            if ($errors) { throw ($errors | Out-String) }
+          }

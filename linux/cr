@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+# Managed by codex-resume-all
+"""Pick local Codex sessions through the app-server protocol."""
+import argparse
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import unicodedata as ud
+from datetime import datetime
+
+SOURCES = ['cli', 'vscode', 'exec', 'appServer', 'subAgent', 'subAgentReview',
+           'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther', 'unknown']
+ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
+
+class Error(Exception):
+    pass
+
+def warn(message):
+    print(f'cr: {message}', file=sys.stderr)
+
+def clean(value):
+    return ''.join(c for c in ' '.join(str(value or '').split()) if c.isprintable())
+
+def width(value):
+    return sum(0 if ud.category(c) in ('Mn', 'Me', 'Cf') else
+               2 if ud.east_asian_width(c) in 'WF' else 1 for c in value)
+
+def fit(value, n):
+    w = width(value)
+    if w > n:
+        while value and w >= n:
+            w -= width(value[-1]); value = value[:-1]
+        value += '…'; w += 1
+    return value + ' ' * max(0, n - w)
+
+def display_path(value):
+    home = os.path.expanduser('~')
+    if value == home or value.startswith(home + os.sep):
+        value = '~' + value[len(home):]
+    return clean(value)
+
+def date(value):
+    try:
+        return datetime.fromtimestamp(value).strftime('%Y-%m-%d %H:%M')
+    except (ValueError, OSError, OverflowError, TypeError):
+        return '-'
+
+class Server:
+    def __init__(self, cli, timeout):
+        self.timeout = timeout
+        self.seq = 0
+        self.lines = queue.Queue()
+        self.proc = subprocess.Popen([cli, 'app-server', '--listen', 'stdio://'],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     encoding='utf-8', bufsize=1)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        try:
+            for line in self.proc.stdout:
+                self.lines.put(line)
+        except (OSError, UnicodeError, ValueError) as e:
+            self.lines.put(e)
+        finally:
+            self.lines.put(None)
+
+    def send(self, message):
+        try:
+            self.proc.stdin.write(json.dumps(message, ensure_ascii=True) + '\n')
+            self.proc.stdin.flush()
+        except (OSError, ValueError) as e:
+            raise Error('App server disconnected while writing.') from e
+
+    def rpc(self, method, params):
+        self.seq += 1
+        i = self.seq
+        self.send(dict(jsonrpc='2.0', id=i, method=method, params=params))
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Error(f'{method} timed out; retry with --timeout SECONDS.')
+            try:
+                line = self.lines.get(timeout=remaining)
+            except queue.Empty:
+                raise Error(f'{method} timed out; retry with --timeout SECONDS.') from None
+            if line is None or isinstance(line, Exception):
+                raise Error(f'App server disconnected during {method}; check Codex installation/configuration.')
+            if not line.strip():
+                continue
+            try:
+                reply = json.loads(line)
+            except ValueError:
+                raise Error(f'Invalid JSON from app server during {method}.') from None
+            if not isinstance(reply, dict):
+                raise Error('Unexpected app-server message.')
+            if 'method' in reply:
+                if 'id' in reply:  # This picker does not accept server-initiated actions.
+                    self.send(dict(jsonrpc='2.0', id=reply['id'], error=dict(code=-32601, message='Unsupported client request')))
+                continue
+            if reply.get('id') != i:
+                continue
+            if 'error' in reply:
+                e = reply['error']
+                message = clean(e.get('message', 'Unknown error') if isinstance(e, dict) else e)
+                code = e.get('code', '?') if isinstance(e, dict) else '?'
+                hint = (' Check your Codex version; try --interactive-only if a source kind is unsupported.'
+                        if method == 'thread/list' else '')
+                raise Error(f'{method}: {message} (code {code}).{hint}')
+            if 'result' not in reply:
+                raise Error(f'Missing result for {method}.')
+            return reply['result']
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill(); self.proc.wait()
+        self.reader.join(timeout=1)
+        if not self.reader.is_alive():
+            self.proc.stdout.close()
+
+
+def collect(server, a):
+    server.rpc('initialize', {'clientInfo': {'name': 'codex-resume-all', 'version': '0.0.0'},
+                              'capabilities': {'experimentalApi': True}})
+    server.send({'jsonrpc': '2.0', 'method': 'initialized'})
+    rows = {}
+    states = [True] if a.archived else [False] if a.active else [False, True]
+    for archived in states:
+        q = dict(currentAccountOnly=a.current_account, modelProviders=[],
+                 sourceKinds=SOURCES[:2] if a.interactive_only else SOURCES,
+                 archived=archived, useStateDbOnly=not a.scan,
+                 sortKey='updated_at', sortDirection='desc', limit=1 if a.last else 100)
+        if not a.all:
+            q['cwd'] = os.getcwd()
+        seen = set()
+        while True:
+            r = server.rpc('thread/list', q)
+            if not isinstance(r, dict) or not isinstance(r.get('data'), list) or 'nextCursor' not in r:
+                raise Error('Unexpected thread/list response; update Codex or this picker.')
+            for t in r['data']:
+                if not isinstance(t, dict) or not isinstance(t.get('id'), str) or not ID_RE.fullmatch(t['id']):
+                    raise Error('Unexpected thread ID; refusing incomplete/unsafe selection.')
+                updated = t.get('updatedAt')
+                if not isinstance(updated, int) or isinstance(updated, bool):
+                    raise Error('Missing/invalid updatedAt; refusing incomplete ordering.')
+                row = dict(id=t['id'], updatedAt=updated, provider=str(t.get('modelProvider') or ''),
+                           cwd=str(t.get('cwd') or ''), archived=archived,
+                           source=source_name(t.get('source')),
+                           title=clean(t.get('name') or t.get('preview') or '(untitled)'))
+                old = rows.get(row['id'])
+                if old is None or row['updatedAt'] > old['updatedAt']:
+                    rows[row['id']] = row
+            c = r['nextCursor']
+            if c is None or c == '' or (a.last and r['data']):
+                break
+            if not isinstance(c, str) or c in seen:
+                raise Error('Invalid/repeated pagination cursor; results may be incomplete.')
+            seen.add(c); q['cursor'] = c
+    ordered = sorted(rows.values(), key=lambda x: (x['updatedAt'], x['id']), reverse=True)
+    return ordered[:1] if a.last else ordered
+
+
+def source_name(value):
+    if isinstance(value, dict):
+        return ':'.join(map(str, value.keys())) or 'unknown'
+    return str(value or 'unknown')
+
+
+def select(rows, a, fzf):
+    color = not a.no_color and 'NO_COLOR' not in os.environ and sys.stdout.isatty() and not a.list
+    def paint(v, c):
+        return f'\033[{c}m{v}\033[0m' if color else v
+    data = [(r['id'], date(r['updatedAt']), clean(r['provider']) or '-', display_path(r['cwd']),
+             'Archived' if r['archived'] else 'Active', clean(r['source']), r['title']) for r in rows]
+    pw = max([8] + [width(t[2]) for t in data]); cw = max([9] + [width(t[3]) for t in data])
+    sw = max([6] + [width(t[5]) for t in data])
+    if not a.list:
+        pw = min(pw, 16); cw = min(cw, 36); sw = min(sw, 12)
+    def line(d, p, c, s, src, t):
+        return '  '.join((fit(d, 16), paint(fit(p, pw), '1;38;5;31'), paint(fit(c, cw), '1;38;5;132'),
+                          paint(fit(s, 8), '33' if s == 'Archived' else '90'), fit(src, sw), t))
+    header = line('Updated', 'Provider', 'Directory', 'State', 'Source', 'Title')
+    if a.list:
+        print(f'{"ID":36}  {header}')
+        for i, *v in data:
+            print(f'{i:36}  {line(*v)}')
+        return None
+    lines = ['HEADER\t' + header] + [i + '\t' + line(*v) for i, *v in data]
+    env = {k: v for k, v in os.environ.items() if k not in ('FZF_DEFAULT_OPTS', 'FZF_DEFAULT_OPTS_FILE')}
+    cmd = [fzf, '--reverse', '--no-sort', '--no-hscroll', '--no-multi', '--header-lines=1',
+           '--delimiter=\t', '--with-nth=2..', '--prompt=Resume > ']
+    cmd += ['--ansi', '--color=fg:-1,bg:-1,fg+:-1,bg+:-1'] if color else ['--color=bw']
+    r = subprocess.run(cmd, input='\n'.join(lines) + '\n', stdout=subprocess.PIPE, encoding='utf-8', env=env)
+    if r.returncode in (1, 130, -2):
+        return None
+    if r.returncode:
+        raise Error(f'fzf exited with code {r.returncode}; check fzf installation.')
+    return r.stdout.split('\t', 1)[0].strip()
+
+
+def parser():
+    p = argparse.ArgumentParser(description='Pick accessible local Codex sessions across accounts and providers.',
+                                epilog='Maintenance: cr-update / cr-uninstall')
+    for k, h in [('all', 'All working directories'), ('last', 'Most recently updated'),
+                 ('scan', 'Allow Codex rollout scan/index repair'), ('no-color', 'Disable colors'),
+                 ('current-account', 'Restrict to the current account'),
+                 ('native-cwd', 'Let Codex choose the resume working directory'),
+                 ('doctor', 'Print local dependency paths and CODEX_HOME')]:
+        p.add_argument('--' + k, action='store_true', help=h)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument('--list', action='store_true', help='List without resuming')
+    g.add_argument('--json', action='store_true', help='List JSON without resuming')
+    g = p.add_mutually_exclusive_group()
+    g.add_argument('--archived', action='store_true', help='Archived only')
+    g.add_argument('--active', action='store_true', help='Non-archived only')
+    g = p.add_mutually_exclusive_group()
+    g.add_argument('--interactive-only', action='store_true', help='CLI and VS Code only')
+    g.add_argument('--include-non-interactive', action='store_true', help='All known sources (default)')
+    p.add_argument('--timeout', type=int, help='RPC timeout in seconds (default 60; 180 with --scan)')
+    return p
+
+
+def main():
+    p = parser(); a = p.parse_args()
+    if a.timeout is not None and not 1 <= a.timeout <= 3600:
+        p.error('--timeout must be between 1 and 3600 seconds')
+    cli = shutil.which('codex'); fzf = shutil.which('fzf')
+    if a.doctor:
+        print(f'codex: {cli or "NOT FOUND"}\nfzf: {fzf or "NOT FOUND"}\nCODEX_HOME: {os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")}')
+        return 0 if cli else 1
+    if not cli:
+        raise Error('Codex not found in PATH. Install the Codex CLI and reopen your terminal.')
+    if not (a.list or a.json or a.last) and not fzf:
+        raise Error('fzf not found in PATH. Install fzf, or use --list / --json / --last.')
+    if a.scan:
+        warn('--scan enables Codex index repair; old rollout metadata may override repaired paths.')
+    timeout = a.timeout or (180 if a.scan else 60)
+    with Server(cli, timeout) as server:
+        rows = collect(server, a)
+        if a.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2)); return 0
+        if not rows:
+            warn('No matching sessions. Try --all, verify CODEX_HOME with --doctor, or explicitly try --scan.')
+            return 0 if a.list else 1
+        sid = rows[0]['id'] if a.last and not a.list else select(rows, a, fzf)
+        if sid is None:
+            return 0
+        selected = next((r for r in rows if r['id'] == sid), None)
+        if selected is None:
+            raise Error('Invalid selection; no session was opened.')
+        if selected['archived']:
+            warn('Unarchiving selected session before resume.')
+            server.rpc('thread/unarchive', {'threadId': sid})
+    args = [cli]
+    if not a.native_cwd:
+        cwd = selected['cwd']
+        if cwd and os.path.isabs(cwd) and os.path.isdir(cwd):
+            args += ['-C', cwd]
+        else:
+            warn(f'Stored directory unavailable ({clean(cwd) or "unknown"}); using native Codex resume behavior.')
+    os.execv(cli, args + ['resume', sid])
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (Error, OSError, ValueError) as e:
+        warn(str(e)); sys.exit(1)
